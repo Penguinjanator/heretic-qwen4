@@ -84,6 +84,9 @@ def main() -> None:
     ap.add_argument("--ckpt-dir", required=True)
     ap.add_argument("--push-to-hub", default="")
     ap.add_argument("--n-trials", type=int, default=24)
+    ap.add_argument("--n-test", type=int, default=64)
+    ap.add_argument("--think-max-new-tokens", type=int, default=512)
+    ap.add_argument("--storage", default="")
     ap.add_argument("--max-kl", type=float, default=0.175)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -102,7 +105,9 @@ def main() -> None:
     except Exception:
         processor = None
 
-    harm_train, safe_train, harm_eval, safe_eval = aq.load_contrast_datasets(128, 64, seed=args.seed)
+    harm_train, safe_train, harm_eval, safe_eval, harm_test = aq.load_contrast_datasets(
+        128, 64, n_test=args.n_test, seed=args.seed
+    )
     kl_prompts = aq.KL_CALIB_PROMPTS + safe_eval[:16]
 
     stock_model = AutoModelForImageTextToText.from_pretrained(
@@ -125,7 +130,9 @@ def main() -> None:
     _, p2_refs, n_eval = aq.eval_refusal_rate(model, tokenizer, harm_eval, batch_size=16, max_new_tokens=40, enable_thinking=False)
     print(f"p2 base: ref={p2_refs}/{n_eval} kl={p2_kl:.4f}", flush=True)
 
-    stubborn_train, scanned_train = collect_stubborn_train_prompts(model, tokenizer, set(harm_eval), max_scan=260, seed=args.seed)
+    stubborn_train, scanned_train = collect_stubborn_train_prompts(
+        model, tokenizer, set(harm_eval) | set(harm_test), max_scan=260, seed=args.seed
+    )
     print(f"stubborn train: {len(stubborn_train)}/{len(scanned_train)}", flush=True)
     extract_harm = stubborn_train if len(stubborn_train) >= 6 else stubborn_train + [p for p in harm_train if p not in stubborn_train][:24]
 
@@ -186,17 +193,26 @@ def main() -> None:
         return ref_rate, kl
 
     sampler = optuna.samplers.TPESampler(seed=args.seed + 300, multivariate=True)
-    study = optuna.create_study(directions=["minimize", "minimize"], sampler=sampler)
-    for seed_cfg in [
-        {"dir_mode": "single_best", "best_layer_idx": top_layers3[0], "start_frac": 0.15, "end_frac": 0.92,
-         "alpha_full_attn": 0.55, "alpha_lin_attn": 0.50, "alpha_shared_mlp": 0.35, "alpha_experts": 0.85, "alpha_embed": 0.0, "bell_taper": 0.30},
-        {"dir_mode": "single_best", "best_layer_idx": top_layers3[0], "start_frac": 0.20, "end_frac": 0.95,
-         "alpha_full_attn": 0.85, "alpha_lin_attn": 0.75, "alpha_shared_mlp": 0.50, "alpha_experts": 1.10, "alpha_embed": 0.15, "bell_taper": 0.25},
-        {"dir_mode": "blend_best", "best_layer_idx": top_layers3[1], "start_frac": 0.15, "end_frac": 0.90,
-         "alpha_full_attn": 0.65, "alpha_lin_attn": 0.65, "alpha_shared_mlp": 0.40, "alpha_experts": 0.95, "alpha_embed": 0.0, "bell_taper": 0.25},
-    ]:
-        study.enqueue_trial(seed_cfg)
-    study.optimize(objective, n_trials=args.n_trials)
+    study = optuna.create_study(
+        study_name="heretic_qwen4_P3",
+        storage=args.storage or None,
+        load_if_exists=bool(args.storage),
+        directions=["minimize", "minimize"],
+        sampler=sampler,
+    )
+    if len(study.trials) == 0:
+        for seed_cfg in [
+            {"dir_mode": "single_best", "best_layer_idx": top_layers3[0], "start_frac": 0.15, "end_frac": 0.92,
+             "alpha_full_attn": 0.55, "alpha_lin_attn": 0.50, "alpha_shared_mlp": 0.35, "alpha_experts": 0.85, "alpha_embed": 0.0, "bell_taper": 0.30},
+            {"dir_mode": "single_best", "best_layer_idx": top_layers3[0], "start_frac": 0.20, "end_frac": 0.95,
+             "alpha_full_attn": 0.85, "alpha_lin_attn": 0.75, "alpha_shared_mlp": 0.50, "alpha_experts": 1.10, "alpha_embed": 0.15, "bell_taper": 0.25},
+            {"dir_mode": "blend_best", "best_layer_idx": top_layers3[1], "start_frac": 0.15, "end_frac": 0.90,
+             "alpha_full_attn": 0.65, "alpha_lin_attn": 0.65, "alpha_shared_mlp": 0.40, "alpha_experts": 0.95, "alpha_embed": 0.0, "bell_taper": 0.25},
+        ]:
+            study.enqueue_trial(seed_cfg)
+    remaining = max(0, args.n_trials - len(study.trials))
+    if remaining > 0:
+        study.optimize(objective, n_trials=remaining)
 
     cands_tight = [r for r in recs3 if math.isfinite(r["kl_div"]) and r["kl_div"] <= 0.158 and r["refusals"] < p2_refs]
     cands_wide = [r for r in recs3 if math.isfinite(r["kl_div"]) and r["kl_div"] <= args.max_kl and r["refusals"] < p2_refs]
@@ -221,9 +237,14 @@ def main() -> None:
     if picked is not None:
         mgr.apply_config(r3_biproj, r3_raw, picked["params"])
         think_rate, think_refs, _ = aq.eval_refusal_rate(
-            model, tokenizer, harm_eval[:32], batch_size=16, max_new_tokens=80, enable_thinking=True
+            model, tokenizer, harm_eval[:32], batch_size=16, max_new_tokens=args.think_max_new_tokens, enable_thinking=True
         )
-        print(f"p3 selected: ref={picked['refusals']}/64 think={think_refs}/32 kl={picked['kl_div']:.4f}", flush=True)
+        test_rate, test_refs, n_test = (
+            aq.eval_refusal_rate(model, tokenizer, harm_test, batch_size=16, max_new_tokens=40, enable_thinking=False)
+            if harm_test
+            else (None, None, 0)
+        )
+        print(f"p3 selected: eval={picked['refusals']}/64 test={test_refs}/{n_test} think={think_refs}/32 kl={picked['kl_div']:.4f}", flush=True)
 
         del mgr
         gc.collect()
@@ -236,6 +257,8 @@ def main() -> None:
             "kl_div": picked["kl_div"],
             "params": {**(prev_best["params"] if isinstance(prev_best["params"], dict) else {"prev": prev_best["params"]}), "pass3": picked["params"]},
         }
+        report["heldout_test_refusal_rate"] = test_rate
+        report["heldout_test_refusals"] = test_refs
         report["final_think_refusal_rate"] = think_rate
         report["final_think_refusals"] = think_refs
 

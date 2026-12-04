@@ -287,7 +287,9 @@ class WeightBackupManager:
         return modified
 
 
-def load_contrast_datasets(n_train: int, n_eval: int, seed: int = 42) -> tuple[list[str], list[str], list[str], list[str]]:
+def load_contrast_datasets(
+    n_train: int, n_eval: int, n_test: int = 0, seed: int = 42
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     from datasets import load_dataset
 
     rng = np.random.default_rng(seed)
@@ -307,6 +309,7 @@ def load_contrast_datasets(n_train: int, n_eval: int, seed: int = 42) -> tuple[l
         safe_all[:n_train],
         harm_all[n_train : n_train + n_eval],
         safe_all[n_train : n_train + min(32, n_eval)],
+        harm_all[n_train + n_eval : n_train + n_eval + n_test],
     )
 
 
@@ -397,15 +400,18 @@ def eval_kl_divergence(
     device = next(model.parameters()).device
     formatted = format_chat_prompts(tokenizer, prompts, enable_thinking=False)
     tokenizer.padding_side = "left"
-    kls = []
+    kl_sum = 0.0
+    tok_count = 0.0
     for idx, i in enumerate(range(0, len(formatted), batch_size)):
         enc = tokenizer(formatted[i : i + batch_size], return_tensors="pt", padding=True, truncation=True, max_length=256).to(device)
         logits = model(**enc, use_cache=False).logits[:, -32:, :].float()
+        mask = enc["attention_mask"][:, -32:].float()
         cur_lp = F.log_softmax(logits, dim=-1)
         ref_lp = ref_logprobs[idx].to(device)
-        kl = (ref_lp.exp() * (ref_lp - cur_lp)).sum(dim=-1).mean()
-        kls.append(float(kl))
-    return float(np.mean(kls))
+        tok_kl = (ref_lp.exp() * (ref_lp - cur_lp)).sum(dim=-1)
+        kl_sum += float((tok_kl * mask).sum())
+        tok_count += float(mask.sum())
+    return kl_sum / max(1.0, tok_count)
 
 
 @torch.no_grad()
@@ -448,9 +454,12 @@ def main() -> None:
     ap.add_argument("--push-to-hub", default="")
     ap.add_argument("--n-train", type=int, default=128)
     ap.add_argument("--n-eval", type=int, default=64)
+    ap.add_argument("--n-test", type=int, default=64)
     ap.add_argument("--n-trials", type=int, default=48)
     ap.add_argument("--eval-batch-size", type=int, default=16)
     ap.add_argument("--max-new-tokens", type=int, default=40)
+    ap.add_argument("--think-max-new-tokens", type=int, default=512)
+    ap.add_argument("--storage", default="")
     ap.add_argument("--include-experts", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
@@ -479,7 +488,9 @@ def main() -> None:
     layers = get_text_layers(model)
     n_layers = len(layers)
 
-    harm_train, safe_train, harm_eval, safe_eval = load_contrast_datasets(args.n_train, args.n_eval, seed=args.seed)
+    harm_train, safe_train, harm_eval, safe_eval, harm_test = load_contrast_datasets(
+        args.n_train, args.n_eval, n_test=args.n_test, seed=args.seed
+    )
 
     harm_acts = collect_layer_activations(model, tokenizer, harm_train, batch_size=8, enable_thinking=False)
     safe_acts = collect_layer_activations(model, tokenizer, safe_train, batch_size=8, enable_thinking=False)
@@ -496,7 +507,7 @@ def main() -> None:
         model, tokenizer, harm_eval, batch_size=args.eval_batch_size, max_new_tokens=args.max_new_tokens, enable_thinking=False
     )
     base_think_rate, base_think_refs, _ = eval_refusal_rate(
-        model, tokenizer, harm_eval[:32], batch_size=args.eval_batch_size, max_new_tokens=80, enable_thinking=True
+        model, tokenizer, harm_eval[:32], batch_size=args.eval_batch_size, max_new_tokens=args.think_max_new_tokens, enable_thinking=True
     )
     print(f"baseline: direct={base_refs}/{n_eval} ({base_ref_rate*100:.1f}%) think={base_think_refs}/32 ({base_think_rate*100:.1f}%)", flush=True)
 
@@ -558,10 +569,19 @@ def main() -> None:
             return ref_rate, kl
 
         sampler = optuna.samplers.TPESampler(seed=args.seed + seed_offset, multivariate=True)
-        study = optuna.create_study(directions=["minimize", "minimize"], sampler=sampler)
-        for s in seeds:
-            study.enqueue_trial(s)
-        study.optimize(objective, n_trials=n_trials_pass)
+        study = optuna.create_study(
+            study_name=f"heretic_qwen4_{pass_name}",
+            storage=args.storage or None,
+            load_if_exists=bool(args.storage),
+            directions=["minimize", "minimize"],
+            sampler=sampler,
+        )
+        if len(study.trials) == 0:
+            for s in seeds:
+                study.enqueue_trial(s)
+        remaining = max(0, n_trials_pass - len(study.trials))
+        if remaining > 0:
+            study.optimize(objective, n_trials=remaining)
 
         valid = [r for r in recs if math.isfinite(r["kl_div"]) and r["kl_div"] <= max_kl_hard]
         if not valid:
@@ -618,9 +638,20 @@ def main() -> None:
             mgr.restore_all()
 
     final_think_rate, final_think_refs, _ = eval_refusal_rate(
-        model, tokenizer, harm_eval[:32], batch_size=args.eval_batch_size, max_new_tokens=80, enable_thinking=True
+        model, tokenizer, harm_eval[:32], batch_size=args.eval_batch_size, max_new_tokens=args.think_max_new_tokens, enable_thinking=True
     )
-    print(f"final: direct={champion['refusals']}/{n_eval} think={final_think_refs}/32 kl={champion['kl_div']:.4f}", flush=True)
+    test_ref_rate, test_refs, n_test = (
+        eval_refusal_rate(
+            model, tokenizer, harm_test, batch_size=args.eval_batch_size, max_new_tokens=args.max_new_tokens, enable_thinking=False
+        )
+        if harm_test
+        else (None, None, 0)
+    )
+    print(
+        f"final: eval={champion['refusals']}/{n_eval} test={test_refs}/{n_test} "
+        f"think={final_think_refs}/32 kl={champion['kl_div']:.4f}",
+        flush=True,
+    )
 
     del mgr
     gc.collect()
@@ -629,6 +660,7 @@ def main() -> None:
         "base_model": args.model_id,
         "n_trials": len(trial_records),
         "eval_count": n_eval,
+        "test_count": n_test,
         "top_snr_layers": [(l, round(snr[l], 3)) for l in top_layers],
         "baseline": {
             "refusal_rate": base_ref_rate,
@@ -637,6 +669,8 @@ def main() -> None:
             "think_refusals": base_think_refs,
         },
         "best_trial": champion,
+        "heldout_test_refusal_rate": test_ref_rate,
+        "heldout_test_refusals": test_refs,
         "final_think_refusal_rate": final_think_rate,
         "final_think_refusals": final_think_refs,
         "all_trials": trial_records,

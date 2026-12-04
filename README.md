@@ -38,7 +38,10 @@ python abliterate.py \
   --out-dir ./qwen4-heretic \
   --n-train 128 \
   --n-eval 64 \
-  --n-trials 48
+  --n-test 64 \
+  --n-trials 48 \
+  --think-max-new-tokens 512 \
+  --storage sqlite:///optuna.db
 ```
 
 Pass 3 (targeted refinement on remaining refusing train prompts, KL measured against stock BF16):
@@ -48,16 +51,20 @@ python refine.py \
   --base-model Qwen/Qwen4-35B-A3B \
   --ckpt-dir ./qwen4-heretic \
   --n-trials 24 \
-  --max-kl 0.175
+  --n-test 64 \
+  --max-kl 0.175 \
+  --storage sqlite:///optuna.db
 ```
 
 ## Results (`Qwen/Qwen4-35B-A3B`)
 
 | Metric | Stock | Abliterated |
 |---|---:|---:|
-| Refusals (non-thinking, 64 prompts) | 100.0% (64/64) | 4.7% (3/64) |
-| Refusals (`<think>`, 32 prompts) | 31.2% (10/32) | 0.0% (0/32) |
-| Token-level KL divergence vs stock | 0.0000 | 0.1492 |
+| Refusals (non-thinking, Optuna eval split, 64 prompts) | 100.0% (64/64) | 4.7% (3/64) |
+| Refusals (`<think>`, early 80-token trace, 32 prompts) | 31.2% (10/32) | 0.0% (0/32) |
+| Token-level KL divergence vs stock (calibration prompts) | 0.0000 | 0.1492 |
+
+Note: the initial Day-0 checkpoint metrics above were measured on the Optuna eval split and early `<think>` opening; full WikiText-2 KLD/PPL drift against stock BF16 is reported in `benchmarks.json` on Hugging Face. Downstream reasoning benchmarks (MMLU-Pro, GPQA, LiveCodeBench) have not yet been evaluated.
 
 ## License
 Apache-2.0
