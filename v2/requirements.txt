@@ -1,0 +1,7 @@
+# Exact versions verified locally against v2/build_dense_lora.py (bit-exact adapter SHA256),
+# v2/analyze_geometry.py, and v2/aggregate_results.py (Python 3.14.8, llama.cpp b12977 / 1579b0254).
+numpy==2.5.3
+torch==2.14.0
+datasets==4.8.5
+gguf==0.19.0
+matplotlib==3.11.2
